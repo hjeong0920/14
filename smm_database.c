@@ -170,10 +170,6 @@ int smmdb_deleteData(int list_nr, int index)
         ndNextPtr->prev = delNdPtr->prev;
     }
     
-    if (ndPrevPtr == NULL)
-        list_database[list_nr] = ndNextPtr;
-    listPtr[list_nr] = NULL;
-
     free(delNdPtr->obj);
     free(delNdPtr);
     

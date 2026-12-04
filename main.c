@@ -20,6 +20,7 @@
 static int board_nr;
 static int food_nr;
 static int festival_nr;
+static int lab_position = -1;
 
 
 
@@ -29,6 +30,7 @@ typedef struct {
     int position;
     int energy;
     int credits;
+    int experiment_target; /* 0 when not doing an experiment */
 } Player;
 
 static Player *players;
@@ -36,7 +38,7 @@ static int player_nr;
 
 //function prototypes
 int isGraduated(void); //check if any player is graduated
-void generatePlayers(int n, int initEnergy); //generate a new player
+int generatePlayers(int n, int initEnergy); //generate a new player
 void printGrades(int player); //print grade history of the player
 void goForward(int player, int step); //make player go "step" steps on the board (check if player is graduated)
 void printPlayerStatus(void); //print all player status at the beginning of each turn
@@ -136,10 +138,26 @@ static int actionNode(int player)
             puts("Already completed.");
             break;
         }
+        if (p->energy < smmObj_getNodeEnergy(node)) {
+            puts("Not enough energy to take this lecture.");
+            break;
+        }
+        char choice[64];
+        for (;;) {
+            printf("Take this lecture (%d credits, energy cost %d)? [y/n]: ",
+                   smmObj_getNodeCredit(node), smmObj_getNodeEnergy(node));
+            if (!fgets(choice, sizeof choice, stdin))
+                return 0;
+            if (choice[0] == 'n' || choice[0] == 'N') {
+                puts("Lecture dropped.");
+                return 1;
+            }
+            if (choice[0] == 'y' || choice[0] == 'Y')
+                break;
+        }
         if (takeLecture(player, smmObj_getName(node), smmObj_getNodeCredit(node)) == GRADE_COUNT)
             return 0;
         p->energy -= smmObj_getNodeEnergy(node);
-        p->graduated = p->credits >= GRADUATE_CREDIT;
         break;
     case FOOD_CHANCE:
     case FESTIVAL: {
@@ -155,23 +173,38 @@ static int actionNode(int player)
     case HOME:
         break; /* goForward already applied the home bonus. */
     case LAB:
+        break; /* Ordinary landing, no experiment in progress. */
     case EXPERIMENT:
-        p->energy -= smmObj_getNodeEnergy(node);
+        p->position = lab_position;
+        p->experiment_target = rand() % MAX_DIE + 1;
+        printf("Moved to %s. Experiment target: %d or higher.\n",
+               smmObj_getName(smmdb_getData(LISTNO_NODE, lab_position)), p->experiment_target);
         break;
     }
     return 1;
 }
 
 
-void generatePlayers(int n, int initEnergy)
+int generatePlayers(int n, int initEnergy)
 {
     players = calloc(n, sizeof *players);
     if (players == NULL)
-        return;
+        return 0;
     for (int i = 0; i < n; ++i) {
-        snprintf(players[i].name, sizeof players[i].name, "Player %d", i + 1);
+        char line[512];
+        do {
+            printf("Player %d name: ", i + 1);
+            if (!fgets(line, sizeof line, stdin))
+                return 0;
+            line[strcspn(line, "\r\n")] = '\0';
+            if (strlen(line) < sizeof players[i].name && line[strspn(line, " \t")])
+                strcpy(players[i].name, line);
+            else
+                puts("Enter a nonempty name shorter than 200 bytes.");
+        } while (!players[i].name[0]);
         players[i].energy = initEnergy;
     }
+    return 1;
 }
 
 void goForward(int player, int steps)
@@ -181,10 +214,15 @@ void goForward(int player, int steps)
     for (int step = 0; step < steps; ++step) {
         p->position = (p->position + 1) % boardSize;
         void *node = smmdb_getData(LISTNO_NODE, p->position);
+        printf(" -> %s\n", smmObj_getName(node));
         if (smmObj_getNodeType(node) == HOME) {
             int bonus = smmObj_getNodeEnergy(node);
             p->energy += bonus;
             printf("Home: energy +%d\n", bonus);
+            if (p->credits >= GRADUATE_CREDIT) {
+                p->graduated = 1;
+                return;
+            }
         }
     }
 }
@@ -200,14 +238,18 @@ int isGraduated(void)
 void printPlayerStatus(void)
 {
     for (int i = 0; i < player_nr; ++i)
-        printf("%s: node %d, energy %d, credits %d\n",
-               players[i].name, players[i].position, players[i].energy, players[i].credits);
+        printf("%s: %s, experiment %s, credits %d, energy %d\n", players[i].name,
+               smmObj_getName(smmdb_getData(LISTNO_NODE, players[i].position)),
+               players[i].experiment_target ? "active" : "off", players[i].credits, players[i].energy);
 }
 
 static void cleanUp(void)
 {
     free(players);
     for (int list = 0; list < LISTNO_OFFSET_GRADE + MAX_PLAYER; ++list) {
+        /* Keep the database cursor at the head while removing tails. */
+        if (smmdb_len(list) > 0)
+            smmdb_getData(list, 0);
         while (smmdb_len(list) > 0)
             smmdb_deleteData(list, smmdb_len(list) - 1);
     }
@@ -223,6 +265,7 @@ int main(void) {
     
     char line[512], extra;
     int player = 0;
+    int needs_lab = 0;
     if (atexit(cleanUp) != 0)
         return EXIT_FAILURE;
 
@@ -248,12 +291,17 @@ int main(void) {
         if (strspn(line, " \t") == strlen(line))
             continue;
         if (sscanf(line, "%199s %d %d %d %c", name, &type, &credit, &energy, &extra) != 4
+            || (board_nr == 0 && type != HOME)
             || type < LECTURE || type > FESTIVAL
             || !storeObject(LISTNO_NODE, smmObj_genObject(BOARD_OBJECT, name, type, credit, energy, GRADE_COUNT))) {
             fprintf(stderr, "Error loading record %d\n", board_nr + 1);
             fclose(fp);
             return EXIT_FAILURE;
         }
+        if (type == LAB && lab_position < 0)
+            lab_position = board_nr;
+        if (type == EXPERIMENT)
+            needs_lab = 1;
         ++board_nr;
     }
     if (ferror(fp) || board_nr == 0) {
@@ -261,6 +309,10 @@ int main(void) {
         return EXIT_FAILURE;
     }
     fclose(fp);
+    if (needs_lab && lab_position < 0) {
+        fprintf(stderr, "An experiment square requires a laboratory on the board.\n");
+        return EXIT_FAILURE;
+    }
     printf("Total number of board nodes : %i\n", board_nr);
     
     
@@ -338,8 +390,7 @@ int main(void) {
             player_nr = (int)count;
     }
     while (player_nr == 0);
-    generatePlayers(player_nr, 100);
-    if (players == NULL)
+    if (!generatePlayers(player_nr, smmObj_getNodeEnergy(smmdb_getData(LISTNO_NODE, 0))))
         return EXIT_FAILURE;
 
     //3. SM Marble game starts ---------------------------------------------------------------------------------
@@ -355,11 +406,23 @@ int main(void) {
         printf("Rolled %d\n", die_result);
 
         //4-3. go forward
-        goForward(player, die_result);
+        if (players[player].experiment_target) {
+            Player *p = &players[player];
+            void *lab = smmdb_getData(LISTNO_NODE, p->position);
+            p->energy -= smmObj_getNodeEnergy(lab);
+            if (die_result >= p->experiment_target) {
+                p->experiment_target = 0;
+                puts("Experiment complete. Move on your next turn.");
+            } else {
+                puts("Experiment failed. Stay in the lab.");
+            }
+        } else {
+            goForward(player, die_result);
 
-        //4-4. take action at the destination node of the board
-        if (!actionNode(player))
-            return EXIT_FAILURE;
+            //4-4. take action at the destination node of the board
+            if (!players[player].graduated && !actionNode(player))
+                return EXIT_FAILURE;
+        }
 
         //4-5. next turn
         if (!players[player].graduated)
